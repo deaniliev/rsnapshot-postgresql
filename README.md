@@ -44,6 +44,18 @@ JOBS=1
 
 Keep it readable only by the user running the script: `chmod 600 rsnapshot-postgres.cnf`.
 
+### Replicas
+
+A hot standby cancels long `pg_dump` queries while it replays WAL ("conflict with recovery"). So if the given host is a standby (`pg_is_in_recovery()`), the script follows it to its primary (cascading standbys included) and dumps from there. The primary is discovered via `pg_stat_wal_receiver` on the standby (needs superuser or `pg_monitor`), or can be set explicitly in the cnf file:
+
+```
+PRIMARY_HOST=master.example.com
+PRIMARY_PORT=5432      # defaults to the port given on the command line
+FOLLOW_PRIMARY=0       # set to 0 to dump from the standby anyway
+```
+
+The backup user must exist on the primary and `pg_hba.conf` there must allow connections from the backup host. Output file names (`postgres-version-<host>.txt`, `postgres-grants-<host>.sql`) keep using the host given on the command line.
+
 ## Restoring
 
 Each database gets its own `restore-<db>.sh` script next to its dump directory. Run it from the directory that contains both the script and the `<db>/` folder:

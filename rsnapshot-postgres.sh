@@ -265,6 +265,56 @@ else
 	exit 1;
 fi
 
+# A hot standby cancels long-running pg_dump queries ("canceling statement due to conflict with recovery") while it
+# replays WAL from the primary, so when the given host is a standby, follow it to its primary and dump from there.
+# Set FOLLOW_PRIMARY=0 in the cnf file to dump from the standby anyway.
+# PRIMARY_HOST / PRIMARY_PORT in the cnf file force the primary address (otherwise it is discovered from the
+# standby's pg_stat_wal_receiver, which needs superuser or pg_monitor / pg_read_all_stats to show the sender host).
+if [[ "${FOLLOW_PRIMARY:-1}" != "0" ]] ;then
+	primary_hint_host="$PRIMARY_HOST"
+	primary_hint_port="${PRIMARY_PORT:-$PG_PORT}"
+	for hop in 1 2 3 4 5 ;do
+		in_recovery=$(psql -X -q -At -d "$PG_MAINT_DB" -c "SELECT pg_is_in_recovery();" 2>/dev/null)
+		if [[ "$in_recovery" == "f" ]] ;then
+			break
+		fi
+		if [[ "$in_recovery" != "t" ]] ;then
+			echo "ERROR: could not determine whether $PGHOST:$PGPORT is a standby (pg_is_in_recovery). Aborting."
+			exit 1
+		fi
+
+		echo "$PGHOST:$PGPORT is a standby (in recovery), looking for its primary ... "
+		if [ -n "$primary_hint_host" ] ;then
+			next_host=$primary_hint_host
+			next_port=$primary_hint_port
+			primary_hint_host=""    # an explicit hint is only valid for the first hop, later hops (cascading standbys) are discovered
+		else
+			IFS='|' read -r next_host next_port < <(psql -X -q -At -d "$PG_MAINT_DB" -c "SELECT sender_host, sender_port FROM pg_stat_wal_receiver WHERE sender_host IS NOT NULL LIMIT 1;" 2>/dev/null)
+		fi
+		if [ -z "$next_host" ] || [[ "$next_host" == /* ]] ;then
+			echo "ERROR: $PGHOST:$PGPORT is a standby but its primary could not be discovered (needs PostgreSQL 11+ and superuser/pg_monitor, or the primary is reached through a unix socket)."
+			echo "       Set PRIMARY_HOST= (and PRIMARY_PORT=) in $PG_CNF_FILE, or FOLLOW_PRIMARY=0 to dump from the standby anyway."
+			exit 1
+		fi
+
+		export PGHOST=$next_host
+		export PGPORT=${next_port:-$PG_PORT}
+		printf "Testing connection to $PGHOST:$PGPORT ... "
+		if [[ "$(psql -X -q -At -d "$PG_MAINT_DB" -c "SELECT 1;" 2>/dev/null)" != "1" ]] ;then
+			printf "ERROR: Cannot connect to the primary $PGHOST:$PGPORT (check pg_hba.conf/firewall and that $PGUSER exists there). Aborting.\n\n"
+			exit 1
+		fi
+		printf "OK.\n"
+	done
+	if [[ "$in_recovery" != "f" ]] ;then
+		echo "ERROR: still a standby after following $hop hops, giving up."
+		exit 1
+	fi
+	if [[ "$PGHOST" != "$PG_HOST" ]] || [[ "$PGPORT" != "$PG_PORT" ]] ;then
+		echo "$PG_HOST:$PG_PORT is a standby, DUMPING FROM PRIMARY $PGHOST:$PGPORT instead."
+	fi
+fi
+
 # dump postgres host version info
 echo " "
 echo "PostgreSQL version info"
